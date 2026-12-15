@@ -4,7 +4,7 @@ Monitor de sistema de escritorio para Linux, escrito en Rust con [eframe/egui](h
 
 Muestra en tiempo real el estado de CPU, RAM, disco y red, con una interfaz gráfica ligera inspirada en paneles tácticos.
 
-![SysJavi](https://img.shields.io/badge/plataforma-Linux-informational) ![Rust](https://img.shields.io/badge/Rust-2021_edition-orange) ![Licencia](https://img.shields.io/badge/licencia-no_comercial-lightgrey)
+![SysJavi](https://img.shields.io/badge/plataforma-Linux-informational) ![Rust](https://img.shields.io/badge/Rust-2021_edition-orange) ![Licencia](https://img.shields.io/badge/licencia-MIT-green)
 
 ## Características
 
@@ -83,4 +83,4 @@ cargo build --release
 
 ## Licencia
 
-Uso no comercial: puedes usar y compartir este software gratuitamente, pero no venderlo ni usarlo con fines comerciales. Consulta [LICENSE](LICENSE) para los términos completos.
+[MIT](LICENSE)

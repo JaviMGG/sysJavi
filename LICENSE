@@ -1,30 +1,21 @@
-Licencia de Uso No Comercial
+MIT License
 
-Copyright (c) 2026 JaviMGG. Todos los derechos reservados salvo lo indicado aquí.
+Copyright (c) 2026 JaviMGG
 
-1. Concesión
-   Se concede permiso, gratuito, para usar, copiar y compartir este software
-   para fines personales y no comerciales, siempre que se cumplan las
-   condiciones de esta licencia.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-2. Compartir
-   Puedes compartir el software (por ejemplo, enviando el enlace al repositorio
-   o una copia sin modificar), siempre que:
-   a) incluyas este archivo LICENSE y el aviso de copyright, y
-   b) no cobres por él ni lo ofrezcas a cambio de ninguna contraprestación.
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-3. Restricciones
-   Sin autorización previa y por escrito de JaviMGG, queda prohibido:
-   a) Usar el software, total o parcialmente, con fines comerciales, o
-      integrarlo en productos o servicios que se vendan, alquilen, licencien
-      o se ofrezcan a cambio de cualquier contraprestación.
-   b) Vender el software o cualquier copia o parte de él.
-   c) Distribuir versiones modificadas del software.
-   d) Presentar el software, total o parcialmente, como obra propia.
-
-4. Sin garantía
-   EL SOFTWARE SE PROPORCIONA "TAL CUAL", SIN GARANTÍA DE NINGÚN TIPO, EXPRESA
-   O IMPLÍCITA, INCLUIDAS, PERO NO LIMITADAS A, LAS GARANTÍAS DE
-   COMERCIALIZACIÓN, IDONEIDAD PARA UN FIN DETERMINADO Y NO INFRACCIÓN. EN
-   NINGÚN CASO EL TITULAR DEL COPYRIGHT SERÁ RESPONSABLE DE NINGUNA
-   RECLAMACIÓN, DAÑO O RESPONSABILIDAD DERIVADOS DEL SOFTWARE O DE SU USO.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
