@@ -1,0 +1,9 @@
+[package]
+name = "sysjavi"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.29"
+sysinfo = "0.32"
+chrono = "0.4"
