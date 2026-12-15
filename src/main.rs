@@ -1,9 +1,13 @@
 use chrono::Local;
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Shape, Stroke, Vec2};
-use std::collections::VecDeque;
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::{HashSet, VecDeque};
 use std::f32::consts::PI;
-use std::sync::mpsc;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::{
@@ -12,6 +16,12 @@ use sysinfo::{
 };
 
 const HISTORY_LEN: usize = 40;
+// Cuántos elementos mostrar en las listas de los dashboards
+const DASHBOARD_LIST_LEN: usize = 3;
+// Cada cuánto se reescanea entera la carpeta de usuario (red de seguridad por si se pierde un evento)
+const FULL_RESCAN_EVERY: Duration = Duration::from_secs(60);
+// Tiempo mínimo entre refrescos de carpetas modificadas (agrupa ráfagas de cambios)
+const FOLDER_DEBOUNCE: Duration = Duration::from_millis(1000);
 
 // Color fijo de la casilla seleccionada (idéntico en modo claro y oscuro)
 const CARD_SELECTED_BG: Color32 = Color32::from_rgb(229, 228, 215);
@@ -175,6 +185,137 @@ impl Section {
 struct ProcessItem {
     name: String,
     memory_mb: f64,
+    cpu_pct: f32,
+    disk_mb: f64,
+}
+
+#[derive(Clone)]
+struct IfaceItem {
+    name: String,
+    down_kbps: f64,
+    up_kbps: f64,
+}
+
+// Elemento de la carpeta de usuario (carpeta o archivo de primer nivel) con su tamaño real en disco
+#[derive(Clone)]
+struct FolderUsage {
+    name: String,
+    bytes: u64,
+    is_dir: bool,
+}
+
+type SharedFolders = Arc<Mutex<Vec<FolderUsage>>>;
+
+// Cuántos elementos mostrar en la ventana de desglose de una carpeta
+const DRILL_LIST_LEN: usize = 25;
+
+// Estado de la ventana "desglose": pila de carpetas (la última es la actual)
+struct DrillState {
+    stack: Vec<PathBuf>,
+    items: Vec<FolderUsage>,
+    loading: bool,
+}
+
+// Tamaño en disco (bloques reales, como `du`). No sigue enlaces simbólicos.
+fn entry_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        0
+    } else if meta.is_dir() {
+        match fs::read_dir(path) {
+            Ok(rd) => rd.flatten().map(|e| entry_size(&e.path())).sum(),
+            Err(_) => 0,
+        }
+    } else {
+        meta.blocks() * 512
+    }
+}
+
+fn scan_top_level(root: &Path) -> Vec<FolderUsage> {
+    let mut out: Vec<FolderUsage> = Vec::new();
+    if let Ok(rd) = fs::read_dir(root) {
+        for e in rd.flatten() {
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            out.push(FolderUsage {
+                name: e.file_name().to_string_lossy().to_string(),
+                bytes: entry_size(&e.path()),
+                is_dir,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    out
+}
+
+// Hilo que vigila la carpeta de usuario con inotify. Cuando cambia algo, solo se
+// recalcula el elemento de primer nivel afectado, así que borrar o modificar una
+// carpeta se refleja en el dashboard casi al instante.
+fn spawn_folder_watcher(root: PathBuf, shared: SharedFolders, ctx: egui::Context) {
+    thread::spawn(move || {
+        let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
+        // Se arranca el watcher antes del escaneo inicial para no perder cambios durante él
+        let _watcher: Option<RecommendedWatcher> = match notify::recommended_watcher(tx) {
+            Ok(mut w) => {
+                let _ = w.watch(&root, RecursiveMode::Recursive);
+                Some(w)
+            }
+            Err(_) => None,
+        };
+
+        let mut items = scan_top_level(&root);
+        *shared.lock().unwrap() = items.clone();
+        ctx.request_repaint();
+
+        let mut dirty: HashSet<String> = HashSet::new();
+        let mut last_refresh = Instant::now();
+        let mut last_full = Instant::now();
+
+        loop {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(Ok(event)) => {
+                    for path in event.paths {
+                        if let Ok(rel) = path.strip_prefix(&root) {
+                            if let Some(first) = rel.components().next() {
+                                dirty.insert(first.as_os_str().to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+
+            let full_due = last_full.elapsed() >= FULL_RESCAN_EVERY;
+            if full_due {
+                items = scan_top_level(&root);
+                dirty.clear();
+                last_full = Instant::now();
+                last_refresh = Instant::now();
+            } else if !dirty.is_empty() && last_refresh.elapsed() >= FOLDER_DEBOUNCE {
+                for name in dirty.drain() {
+                    let path = root.join(&name);
+                    items.retain(|i| i.name != name);
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
+                        items.push(FolderUsage {
+                            name,
+                            bytes: entry_size(&path),
+                            is_dir: meta.is_dir(),
+                        });
+                    }
+                }
+                items.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+                last_refresh = Instant::now();
+            } else {
+                continue;
+            }
+
+            *shared.lock().unwrap() = items.clone();
+            ctx.request_repaint();
+        }
+    });
 }
 
 struct MetricsSnapshot {
@@ -182,12 +323,15 @@ struct MetricsSnapshot {
     core_usages: Vec<f32>,
     ram_used_gb: f64,
     ram_total_gb: f64,
-    top_processes: Vec<ProcessItem>,
+    top_mem_processes: Vec<ProcessItem>,
+    top_cpu_processes: Vec<ProcessItem>,
+    top_disk_processes: Vec<ProcessItem>,
     gpu_usage: f32,
     disk_used_gb: f64,
     disk_total_gb: f64,
     net_down_kbps: f64,
     net_up_kbps: f64,
+    net_ifaces: Vec<IfaceItem>,
     uptime_secs: u64,
     last_read_str: String,
 }
@@ -206,7 +350,9 @@ struct SysJaviApp {
     ram_used_gb: f64,
     ram_total_gb: f64,
     ram_history: VecDeque<f32>,
-    top_processes: Vec<ProcessItem>,
+    top_mem_processes: Vec<ProcessItem>,
+    top_cpu_processes: Vec<ProcessItem>,
+    top_disk_processes: Vec<ProcessItem>,
 
     gpu_usage: f32,
     gpu_history: VecDeque<f32>,
@@ -218,6 +364,16 @@ struct SysJaviApp {
     net_up_kbps: f64,
     net_down_history: VecDeque<f32>,
     net_up_history: VecDeque<f32>,
+    net_ifaces: Vec<IfaceItem>,
+
+    // Carpetas de usuario con tamaño en vivo (lo actualiza el hilo de vigilancia)
+    folders: SharedFolders,
+    home_dir: PathBuf,
+
+    // Ventana de desglose de una carpeta (None = cerrada)
+    drill: Option<DrillState>,
+    // Resultados del escaneo en segundo plano de la carpeta de desglose
+    drill_rx: Option<mpsc::Receiver<(PathBuf, Vec<FolderUsage>)>>,
 
     uptime_secs: u64,
     last_read_str: String,
@@ -232,7 +388,7 @@ impl SysJaviApp {
                 RefreshKind::new()
                     .with_cpu(CpuRefreshKind::everything())
                     .with_memory(MemoryRefreshKind::everything())
-                    .with_processes(ProcessRefreshKind::new().with_memory()),
+                    .with_processes(ProcessRefreshKind::everything()),
             );
             sys.refresh_all();
 
@@ -241,7 +397,9 @@ impl SysJaviApp {
             let mut last_process_update = Instant::now() - Duration::from_secs(10);
             let mut last_disk_update = Instant::now() - Duration::from_secs(10);
             let mut gpu_usage = 16.0_f32;
-            let mut top_processes: Vec<ProcessItem> = Vec::new();
+            let mut top_mem_processes: Vec<ProcessItem> = Vec::new();
+            let mut top_cpu_processes: Vec<ProcessItem> = Vec::new();
+            let mut top_disk_processes: Vec<ProcessItem> = Vec::new();
             let mut disk_used_gb = 0.0_f64;
             let mut disk_total_gb = 1.0_f64;
 
@@ -252,15 +410,53 @@ impl SysJaviApp {
 
                 let now = Instant::now();
                 if last_process_update.elapsed() >= Duration::from_secs(5) {
-                    sys.refresh_processes(ProcessesToUpdate::All, false);
-                    let mut procs: Vec<_> = sys.processes().values().collect();
-                    procs.sort_by(|a, b| b.memory().cmp(&a.memory()));
-                    top_processes = procs
-                        .into_iter()
+                    sys.refresh_processes(ProcessesToUpdate::All, true);
+                    let mut by_mem: Vec<_> = sys.processes().values().collect();
+                    by_mem.sort_by(|a, b| b.memory().cmp(&a.memory()));
+                    top_mem_processes = by_mem
+                        .iter()
                         .take(3)
                         .map(|p| ProcessItem {
                             name: p.name().to_string_lossy().to_string(),
                             memory_mb: p.memory() as f64 / (1024.0 * 1024.0),
+                            cpu_pct: p.cpu_usage(),
+                            disk_mb: (p.disk_usage().total_read_bytes + p.disk_usage().total_written_bytes)
+                                as f64
+                                / (1024.0 * 1024.0),
+                        })
+                        .collect();
+
+                    let mut by_cpu: Vec<_> = sys.processes().values().collect();
+                    by_cpu.sort_by(|a, b| b.cpu_usage().partial_cmp(&a.cpu_usage()).unwrap_or(std::cmp::Ordering::Equal));
+                    top_cpu_processes = by_cpu
+                        .iter()
+                        .take(3)
+                        .map(|p| ProcessItem {
+                            name: p.name().to_string_lossy().to_string(),
+                            memory_mb: p.memory() as f64 / (1024.0 * 1024.0),
+                            cpu_pct: p.cpu_usage(),
+                            disk_mb: (p.disk_usage().total_read_bytes + p.disk_usage().total_written_bytes)
+                                as f64
+                                / (1024.0 * 1024.0),
+                        })
+                        .collect();
+
+                    let mut by_disk: Vec<_> = sys.processes().values().collect();
+                    by_disk.sort_by(|a, b| {
+                        let da = a.disk_usage().total_read_bytes + a.disk_usage().total_written_bytes;
+                        let db = b.disk_usage().total_read_bytes + b.disk_usage().total_written_bytes;
+                        db.cmp(&da)
+                    });
+                    top_disk_processes = by_disk
+                        .iter()
+                        .take(3)
+                        .map(|p| ProcessItem {
+                            name: p.name().to_string_lossy().to_string(),
+                            memory_mb: p.memory() as f64 / (1024.0 * 1024.0),
+                            cpu_pct: p.cpu_usage(),
+                            disk_mb: (p.disk_usage().total_read_bytes + p.disk_usage().total_written_bytes)
+                                as f64
+                                / (1024.0 * 1024.0),
                         })
                         .collect();
                     last_process_update = now;
@@ -292,22 +488,36 @@ impl SysJaviApp {
 
                 let mut rx = 0u64;
                 let mut txb = 0u64;
-                for (_name, data) in networks.iter() {
+                let mut net_ifaces: Vec<IfaceItem> = Vec::new();
+                for (name, data) in networks.iter() {
                     rx += data.received();
                     txb += data.transmitted();
+                    net_ifaces.push(IfaceItem {
+                        name: name.clone(),
+                        down_kbps: data.received() as f64 / 1024.0,
+                        up_kbps: data.transmitted() as f64 / 1024.0,
+                    });
                 }
+                net_ifaces.sort_by(|a, b| {
+                    (b.down_kbps + b.up_kbps)
+                        .partial_cmp(&(a.down_kbps + a.up_kbps))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
 
                 let snapshot = MetricsSnapshot {
                     cpu_usage,
                     core_usages,
                     ram_used_gb,
                     ram_total_gb,
-                    top_processes: top_processes.clone(),
+                    top_mem_processes: top_mem_processes.clone(),
+                    top_cpu_processes: top_cpu_processes.clone(),
+                    top_disk_processes: top_disk_processes.clone(),
                     gpu_usage,
                     disk_used_gb,
                     disk_total_gb,
                     net_down_kbps: rx as f64 / 1024.0,
                     net_up_kbps: txb as f64 / 1024.0,
+                    net_ifaces,
                     uptime_secs: System::uptime(),
                     last_read_str: Local::now().format("%H:%M:%S").to_string(),
                 };
@@ -320,6 +530,11 @@ impl SysJaviApp {
             }
         });
 
+        let folders: SharedFolders = Arc::new(Mutex::new(Vec::new()));
+        if let Some(home) = std::env::var_os("HOME") {
+            spawn_folder_watcher(PathBuf::from(home), folders.clone(), cc.egui_ctx.clone());
+        }
+
         let app = Self {
             metrics_rx: rx,
             last_update: Instant::now(),
@@ -331,7 +546,9 @@ impl SysJaviApp {
             ram_used_gb: 0.0,
             ram_total_gb: 16.0,
             ram_history: VecDeque::from(vec![0.0; HISTORY_LEN]),
-            top_processes: Vec::new(),
+            top_mem_processes: Vec::new(),
+            top_cpu_processes: Vec::new(),
+            top_disk_processes: Vec::new(),
             gpu_usage: 16.0,
             gpu_history: VecDeque::from(vec![16.0; HISTORY_LEN]),
             disk_used_gb: 0.0,
@@ -340,6 +557,11 @@ impl SysJaviApp {
             net_up_kbps: 0.0,
             net_down_history: VecDeque::from(vec![0.0; HISTORY_LEN]),
             net_up_history: VecDeque::from(vec![0.0; HISTORY_LEN]),
+            net_ifaces: Vec::new(),
+            folders,
+            home_dir: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
+            drill: None,
+            drill_rx: None,
             uptime_secs: System::uptime(),
             last_read_str: Local::now().format("%H:%M:%S").to_string(),
         };
@@ -386,7 +608,9 @@ impl SysJaviApp {
         self.ram_total_gb = snap.ram_total_gb;
         let ram_pct = ((self.ram_used_gb / self.ram_total_gb) * 100.0) as f32;
         Self::push_history(&mut self.ram_history, ram_pct);
-        self.top_processes = snap.top_processes;
+        self.top_mem_processes = snap.top_mem_processes;
+        self.top_cpu_processes = snap.top_cpu_processes;
+        self.top_disk_processes = snap.top_disk_processes;
 
         self.gpu_usage = snap.gpu_usage;
         Self::push_history(&mut self.gpu_history, self.gpu_usage);
@@ -396,6 +620,7 @@ impl SysJaviApp {
 
         self.net_down_kbps = snap.net_down_kbps;
         self.net_up_kbps = snap.net_up_kbps;
+        self.net_ifaces = snap.net_ifaces;
         Self::push_history(&mut self.net_down_history, self.net_down_kbps as f32);
         Self::push_history(&mut self.net_up_history, self.net_up_kbps as f32);
 
@@ -452,6 +677,318 @@ impl SysJaviApp {
             format!("{}d {}h {}m", days, hours, mins)
         } else {
             format!("{}h {}m", hours, mins)
+        }
+    }
+
+    // Dashboard propio de cada apartado: muestra qué elementos consumen más de ese recurso
+    fn draw_section_dashboard(&mut self, ui: &mut egui::Ui, t: &Theme, sec: Section) {
+        ui.label(
+            egui::RichText::new(format!("DASHBOARD · {}", sec.title().to_uppercase()))
+                .font(FontId::proportional(11.5))
+                .strong()
+                .color(t.text_muted),
+        );
+        ui.add_space(8.0);
+
+        match sec {
+            Section::Cpu => {
+                let rows = process_rows(&self.top_cpu_processes, |p| format!("{:.1} % CPU", p.cpu_pct));
+                draw_ranked_list(ui, t, "Programas que más procesador usan", &rows, "Sin datos todavía...", false);
+            }
+            Section::Ram => {
+                let rows = process_rows(&self.top_mem_processes, |p| format!("{:.0} MB", p.memory_mb));
+                draw_ranked_list(ui, t, "Programas que más memoria RAM usan", &rows, "Sin datos todavía...", false);
+            }
+            Section::Gpu => {
+                ui.label(
+                    egui::RichText::new("El uso de GPU por programa no está disponible en este monitor.")
+                        .font(FontId::proportional(12.0))
+                        .color(t.text_muted),
+                );
+            }
+            Section::Disk => {
+                // Lectura en vivo del hilo de vigilancia: se actualiza al crear, borrar o modificar archivos
+                let folders = self.folders.lock().map(|g| g.clone()).unwrap_or_default();
+                let rows: Vec<(String, String)> = folders
+                    .iter()
+                    .take(DASHBOARD_LIST_LEN)
+                    .map(|f| {
+                        let name = if f.is_dir { format!("{}/", f.name) } else { f.name.clone() };
+                        (name, format_bytes(f.bytes))
+                    })
+                    .collect();
+                let clicked = draw_ranked_list(
+                    ui,
+                    t,
+                    "Carpetas y archivos de tu carpeta personal que más espacio ocupan · en vivo · pulsa una carpeta para ver su contenido",
+                    &rows,
+                    "Escaneando la carpeta personal...",
+                    true,
+                );
+                // Pulsar una carpeta abre su desglose (los archivos no tienen contenido que desglosar)
+                if let Some(f) = clicked.and_then(|i| folders.get(i)) {
+                    if f.is_dir {
+                        let path = self.home_dir.join(&f.name);
+                        self.open_drill(path);
+                    }
+                }
+                ui.add_space(14.0);
+                let rows = process_rows(&self.top_disk_processes, |p| format!("{:.0} MB E/S", p.disk_mb));
+                draw_ranked_list(ui, t, "Programas con más lectura/escritura en disco", &rows, "Sin datos todavía...", false);
+            }
+            Section::Net => {
+                let rows: Vec<(String, String)> = self
+                    .net_ifaces
+                    .iter()
+                    .take(DASHBOARD_LIST_LEN)
+                    .map(|i| {
+                        (
+                            i.name.clone(),
+                            format!("↓ {}  ↑ {}", Self::format_speed(i.down_kbps), Self::format_speed(i.up_kbps)),
+                        )
+                    })
+                    .collect();
+                draw_ranked_list(ui, t, "Interfaces de red con más tráfico", &rows, "Sin interfaces activas", false);
+            }
+        }
+    }
+
+    // --- DESGLOSE DE CARPETAS (ventana al pulsar una carpeta del dashboard de disco) ---
+
+    // Lanza el escaneo de una carpeta en un hilo aparte para no bloquear la interfaz
+    fn start_drill_scan(&mut self, path: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        self.drill_rx = Some(rx);
+        thread::spawn(move || {
+            let items = scan_top_level(&path);
+            let _ = tx.send((path, items));
+        });
+    }
+
+    fn open_drill(&mut self, path: PathBuf) {
+        self.drill = Some(DrillState {
+            stack: vec![path.clone()],
+            items: Vec::new(),
+            loading: true,
+        });
+        self.start_drill_scan(path);
+    }
+
+    fn drill_push(&mut self, path: PathBuf) {
+        if let Some(d) = &mut self.drill {
+            d.stack.push(path.clone());
+            d.items.clear();
+            d.loading = true;
+        }
+        self.start_drill_scan(path);
+    }
+
+    fn drill_pop(&mut self) {
+        let mut target = None;
+        if let Some(d) = &mut self.drill {
+            if d.stack.len() > 1 {
+                d.stack.pop();
+                d.items.clear();
+                d.loading = true;
+                target = d.stack.last().cloned();
+            }
+        }
+        if let Some(path) = target {
+            self.start_drill_scan(path);
+        }
+    }
+
+    fn drill_refresh(&mut self) {
+        let mut target = None;
+        if let Some(d) = &mut self.drill {
+            d.loading = true;
+            target = d.stack.last().cloned();
+        }
+        if let Some(path) = target {
+            self.start_drill_scan(path);
+        }
+    }
+
+    // Recoge el resultado del escaneo si sigue siendo la carpeta actual
+    fn poll_drill(&mut self) {
+        let Some(rx) = &self.drill_rx else { return };
+        let mut latest = None;
+        while let Ok(result) = rx.try_recv() {
+            latest = Some(result);
+        }
+        if let (Some((path, items)), Some(d)) = (latest, &mut self.drill) {
+            if d.stack.last() == Some(&path) {
+                d.items = items;
+                d.loading = false;
+            }
+        }
+    }
+
+    fn draw_drill_window(&mut self, ctx: &egui::Context, t: &Theme) {
+        let Some(state) = &self.drill else { return };
+        let current = state.stack.last().cloned().unwrap_or_default();
+        let depth = state.stack.len();
+        let loading = state.loading;
+        let items = state.items.clone();
+        let home = self.home_dir.clone();
+        let total: u64 = items.iter().map(|i| i.bytes).sum();
+
+        let mut open = true;
+        let mut go_up = false;
+        let mut refresh = false;
+        let mut navigate: Option<PathBuf> = None;
+
+        egui::Window::new("Desglose de carpeta")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([580.0, 520.0])
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(egui::Frame::window(&ctx.style()).fill(t.bg_panel))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(depth > 1, egui::Button::new("⬅ Subir"))
+                        .clicked()
+                    {
+                        go_up = true;
+                    }
+                    if ui.button("↻ Actualizar").clicked() {
+                        refresh = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(if loading { "Escaneando…" } else { "" })
+                                .font(FontId::proportional(12.0))
+                                .color(t.text_muted),
+                        );
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("RUTA")
+                        .font(FontId::monospace(11.0))
+                        .strong()
+                        .color(t.text_muted),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(current.display().to_string())
+                            .font(FontId::monospace(12.5))
+                            .color(t.accent_deep),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {} elementos · {} en total",
+                        pretty_path(&current, &home),
+                        items.len(),
+                        format_bytes(total)
+                    ))
+                    .font(FontId::proportional(12.0))
+                    .color(t.text_muted),
+                );
+                ui.add_space(10.0);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if items.is_empty() {
+                            let msg = if loading {
+                                "Escaneando la carpeta..."
+                            } else {
+                                "Esta carpeta está vacía."
+                            };
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .font(FontId::proportional(12.5))
+                                    .color(t.text_muted),
+                            );
+                            return;
+                        }
+
+                        for (idx, item) in items.iter().take(DRILL_LIST_LEN).enumerate() {
+                            let path = current.join(&item.name);
+                            let pct = if total > 0 {
+                                item.bytes as f64 * 100.0 / total as f64
+                            } else {
+                                0.0
+                            };
+                            let label = if item.is_dir {
+                                format!("{}/", item.name)
+                            } else {
+                                item.name.clone()
+                            };
+
+                            let frame = egui::Frame::none()
+                                .fill(t.bg_chart_box)
+                                .stroke(Stroke::new(1.0_f32, t.border_dim))
+                                .inner_margin(egui::Margin::symmetric(12.0, 7.0))
+                                .rounding(Rounding::same(3.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(label)
+                                                    .font(FontId::proportional(13.5))
+                                                    .strong()
+                                                    .color(t.text_primary),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(pretty_path(&path, &home))
+                                                    .font(FontId::monospace(11.0))
+                                                    .color(t.text_muted),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{}  ({:.0} %)",
+                                                        format_bytes(item.bytes),
+                                                        pct
+                                                    ))
+                                                    .font(FontId::monospace(12.5))
+                                                    .color(t.chart_value),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+
+                            if item.is_dir {
+                                let resp = ui
+                                    .interact(
+                                        frame.response.rect,
+                                        ui.id().with(("drill_row", idx)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Pulsa para entrar en esta carpeta");
+                                if resp.clicked() {
+                                    navigate = Some(path);
+                                }
+                            }
+                            ui.add_space(5.0);
+                        }
+                    });
+            });
+
+        if !open {
+            self.drill = None;
+            self.drill_rx = None;
+            return;
+        }
+        if go_up {
+            self.drill_pop();
+        } else if refresh {
+            self.drill_refresh();
+        } else if let Some(path) = navigate {
+            self.drill_push(path);
         }
     }
 
@@ -653,6 +1190,7 @@ impl SysJaviApp {
                     }
                 }
             });
+
     }
 
     fn draw_ram_panel(&self, ui: &mut egui::Ui, t: &Theme, accent: Color32) {
@@ -700,52 +1238,6 @@ impl SysJaviApp {
             p.rect_filled(s_rect, Rounding::same(2.0), color);
         }
 
-        ui.add_space(14.0);
-        ui.label(
-            egui::RichText::new("Programas abiertos que más memoria usan")
-                .font(FontId::proportional(12.5))
-                .color(t.text_muted),
-        );
-        ui.add_space(8.0);
-
-        for (idx, proc_item) in self.top_processes.iter().enumerate() {
-            egui::Frame::none()
-                .fill(t.bg_chart_box)
-                .stroke(Stroke::new(1.0_f32, t.border_dim))
-                .inner_margin(egui::Margin::symmetric(12.0, 9.0))
-                .rounding(Rounding::same(3.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        egui::Frame::none()
-                            .fill(t.accent)
-                            .inner_margin(egui::Margin::symmetric(6.0, 1.5))
-                            .rounding(Rounding::same(2.0))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("0{}", idx + 1))
-                                        .font(FontId::monospace(10.5))
-                                        .strong()
-                                        .color(Color32::from_rgb(20, 24, 22)),
-                                );
-                            });
-
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(&proc_item.name)
-                                .font(FontId::proportional(13.5))
-                                .color(t.text_primary),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(format!("{:.0} MB", proc_item.memory_mb))
-                                    .font(FontId::monospace(12.5))
-                                    .color(t.chart_value),
-                            );
-                        });
-                    });
-                });
-            ui.add_space(6.0);
-        }
     }
 
     fn draw_gpu_panel(&self, ui: &mut egui::Ui, t: &Theme, accent: Color32) {
@@ -1008,6 +1500,7 @@ impl eframe::App for SysJaviApp {
         }
 
         self.poll_metrics();
+        self.poll_drill();
         ctx.request_repaint_after(Duration::from_millis(500));
 
         let t = self.theme();
@@ -1119,13 +1612,7 @@ impl eframe::App for SysJaviApp {
                             .color(t.text_muted),
                     );
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new("SysJavi · Rust Nativo")
-                                .font(FontId::proportional(11.5))
-                                .color(t.text_muted),
-                        );
-                    });
+
                 });
             });
 
@@ -1317,6 +1804,8 @@ impl eframe::App for SysJaviApp {
                         self.draw_main_visual(ui, &t);
 
                         ui.add_space(16.0);
+                        self.draw_section_dashboard(ui, &t, self.selected);
+                        ui.add_space(14.0);
 
                         let status_text = if high_load {
                             "Uso elevado en este momento"
@@ -1336,11 +1825,6 @@ impl eframe::App for SysJaviApp {
                                 t.text_primary,
                             ),
                             ("ACTUALIZACIÓN", "Cada 1 segundo".to_string(), t.text_primary),
-                            (
-                                "APLICACIÓN",
-                                "SysJavi (eframe + sysinfo)".to_string(),
-                                t.accent_deep,
-                            ),
                         ];
 
                         for (label, value, val_color) in rows {
@@ -1368,10 +1852,128 @@ impl eframe::App for SysJaviApp {
                         }
                     });
             });
+
+        // Ventana flotante de desglose (solo si está abierta)
+        self.draw_drill_window(ctx, &t);
     }
 }
 
 // --- FUNCIONES AUXILIARES DE DIBUJO ---
+
+fn format_bytes(bytes: u64) -> String {
+    let b = bytes as f64;
+    let kb = 1024.0;
+    let mb = kb * 1024.0;
+    let gb = mb * 1024.0;
+    if b >= gb {
+        format!("{:.1} GB", b / gb)
+    } else if b >= mb {
+        format!("{:.0} MB", b / mb)
+    } else if b >= kb {
+        format!("{:.0} KB", b / kb)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn process_rows<F>(items: &[ProcessItem], value: F) -> Vec<(String, String)>
+where
+    F: Fn(&ProcessItem) -> String,
+{
+    items
+        .iter()
+        .take(DASHBOARD_LIST_LEN)
+        .map(|p| (p.name.clone(), value(p)))
+        .collect()
+}
+
+// Lista ranking: número, nombre a la izquierda y valor a la derecha.
+// Si `clickable` es true, devuelve el índice de la fila pulsada.
+fn draw_ranked_list(
+    ui: &mut egui::Ui,
+    t: &Theme,
+    title: &str,
+    rows: &[(String, String)],
+    empty_msg: &str,
+    clickable: bool,
+) -> Option<usize> {
+    let mut clicked = None;
+    ui.label(
+        egui::RichText::new(title)
+            .font(FontId::proportional(12.5))
+            .color(t.text_muted),
+    );
+    ui.add_space(8.0);
+    if rows.is_empty() {
+        ui.label(
+            egui::RichText::new(empty_msg)
+                .font(FontId::proportional(12.0))
+                .color(t.text_muted),
+        );
+        return None;
+    }
+    for (idx, (name, value)) in rows.iter().enumerate() {
+        let frame_resp = egui::Frame::none()
+            .fill(t.bg_chart_box)
+            .stroke(Stroke::new(1.0_f32, t.border_dim))
+            .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+            .rounding(Rounding::same(3.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    egui::Frame::none()
+                        .fill(t.accent)
+                        .inner_margin(egui::Margin::symmetric(6.0, 1.5))
+                        .rounding(Rounding::same(2.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("0{}", idx + 1))
+                                    .font(FontId::monospace(10.5))
+                                    .strong()
+                                    .color(Color32::from_rgb(20, 24, 22)),
+                            );
+                        });
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(name.as_str())
+                            .font(FontId::proportional(13.5))
+                            .color(t.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(value.as_str())
+                                .font(FontId::monospace(12.5))
+                                .color(t.chart_value),
+                        );
+                    });
+                });
+            });
+        if clickable {
+            let resp = ui
+                .interact(
+                    frame_resp.response.rect,
+                    ui.id().with(("ranked_row", title, idx)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Pulsa para ver lo que ocupa dentro");
+            if resp.clicked() {
+                clicked = Some(idx);
+            }
+        }
+        ui.add_space(6.0);
+    }
+    clicked
+}
+
+// Ruta mostrada con "~" en lugar de la carpeta personal
+fn pretty_path(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rel) if rel.as_os_str().is_empty() => "~".to_string(),
+        Ok(rel) => format!("~/{}", rel.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
 fn draw_thin_bar(ui: &mut egui::Ui, width: f32, ratio: f32, color: Color32, bg: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
     let p = ui.painter();
@@ -1423,4 +2025,56 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(SysJaviApp::new(cc)))),
     )
+}
+#[cfg(test)]
+mod folder_watch_tests {
+    use super::*;
+
+    fn find(shared: &SharedFolders, name: &str) -> Option<u64> {
+        shared
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.bytes)
+    }
+
+    fn wait_until(shared: &SharedFolders, mut cond: impl FnMut(&SharedFolders) -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if cond(shared) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    #[test]
+    fn folder_sizes_follow_disk_changes_live() {
+        let root = std::env::temp_dir().join(format!("sysjavi_watch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("big")).unwrap();
+        fs::write(root.join("big/a.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+
+        let shared: SharedFolders = Arc::new(Mutex::new(Vec::new()));
+        spawn_folder_watcher(root.clone(), shared.clone(), egui::Context::default());
+
+        // Escaneo inicial: "big" ocupa al menos 2 MB
+        assert!(wait_until(&shared, |s| find(s, "big").is_some_and(|b| b >= 2 * 1024 * 1024)));
+
+        // Crecer: añadir 4 MB más dentro de la carpeta
+        fs::write(root.join("big/b.bin"), vec![0u8; 4 * 1024 * 1024]).unwrap();
+        assert!(wait_until(&shared, |s| find(s, "big").is_some_and(|b| b >= 6 * 1024 * 1024)));
+
+        // Modificar: reducir el archivo a la mitad
+        fs::write(root.join("big/a.bin"), vec![0u8; 1024]).unwrap();
+        assert!(wait_until(&shared, |s| find(s, "big").is_some_and(|b| b < 5 * 1024 * 1024)));
+
+        // Borrar la carpeta: desaparece del listado
+        fs::remove_dir_all(root.join("big")).unwrap();
+        assert!(wait_until(&shared, |s| find(s, "big").is_none()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
