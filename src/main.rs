@@ -411,7 +411,12 @@ impl SysJaviApp {
                 let now = Instant::now();
                 if last_process_update.elapsed() >= Duration::from_secs(5) {
                     sys.refresh_processes(ProcessesToUpdate::All, true);
-                    let mut by_mem: Vec<_> = sys.processes().values().collect();
+                    // Excluye hilos: en Linux cada hilo aparece como proceso y reporta la memoria del proceso entero.
+                    let mut by_mem: Vec<_> = sys
+                        .processes()
+                        .values()
+                        .filter(|p| p.thread_kind().is_none())
+                        .collect();
                     by_mem.sort_by(|a, b| b.memory().cmp(&a.memory()));
                     top_mem_processes = by_mem
                         .iter()
@@ -426,7 +431,11 @@ impl SysJaviApp {
                         })
                         .collect();
 
-                    let mut by_cpu: Vec<_> = sys.processes().values().collect();
+                    let mut by_cpu: Vec<_> = sys
+                        .processes()
+                        .values()
+                        .filter(|p| p.thread_kind().is_none())
+                        .collect();
                     by_cpu.sort_by(|a, b| b.cpu_usage().partial_cmp(&a.cpu_usage()).unwrap_or(std::cmp::Ordering::Equal));
                     top_cpu_processes = by_cpu
                         .iter()
@@ -441,7 +450,11 @@ impl SysJaviApp {
                         })
                         .collect();
 
-                    let mut by_disk: Vec<_> = sys.processes().values().collect();
+                    let mut by_disk: Vec<_> = sys
+                        .processes()
+                        .values()
+                        .filter(|p| p.thread_kind().is_none())
+                        .collect();
                     by_disk.sort_by(|a, b| {
                         let da = a.disk_usage().total_read_bytes + a.disk_usage().total_written_bytes;
                         let db = b.disk_usage().total_read_bytes + b.disk_usage().total_written_bytes;
