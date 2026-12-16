@@ -1032,10 +1032,32 @@ impl SysJaviApp {
         let inner = rect.shrink(6.0);
 
         match sec {
-            Section::Cpu | Section::Ram | Section::Gpu => {
+            Section::Ram => {
+                // Mismas casillas que la barra de RAM de su ventana (24 segmentos, 6 x 4)
+                let ratio = (self.ram_used_gb / self.ram_total_gb).clamp(0.0, 1.0) as f32;
+                let active = (ratio * 24.0).round() as usize;
+                let (cols, rows) = (6usize, 4usize);
+                let gap = 2.0;
+                let cell_w = (inner.width() - gap * (cols - 1) as f32) / cols as f32;
+                let cell_h = (inner.height() - gap * (rows - 1) as f32) / rows as f32;
+                for i in 0..cols * rows {
+                    let col = i % cols;
+                    // Se llena desde abajo a la izquierda, como la barra de la ventana
+                    let row = rows - 1 - i / cols;
+                    let x0 = inner.left() + col as f32 * (cell_w + gap);
+                    let y0 = inner.top() + row as f32 * (cell_h + gap);
+                    let cell = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(cell_w, cell_h));
+                    let color = if i < active {
+                        accent
+                    } else {
+                        Color32::from_rgb(58, 68, 63)
+                    };
+                    painter.rect_filled(cell, Rounding::same(1.0), color);
+                }
+            }
+            Section::Cpu | Section::Gpu => {
                 let data = match sec {
                     Section::Cpu => &self.cpu_history,
-                    Section::Ram => &self.ram_history,
                     _ => &self.gpu_history,
                 };
                 if data.len() > 1 {
@@ -1536,12 +1558,15 @@ impl eframe::App for SysJaviApp {
                             .strong()
                             .color(t.top_bar_text),
                     );
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new("· Monitor del sistema en directo")
-                            .font(FontId::proportional(12.5))
-                            .color(t.top_bar_muted),
-                    );
+                    // El subtítulo solo se muestra si la ventana tiene ancho suficiente
+                    if ctx.screen_rect().width() >= 760.0 {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("· Monitor del sistema en directo")
+                                .font(FontId::proportional(12.5))
+                                .color(t.top_bar_muted),
+                        );
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
@@ -1630,8 +1655,10 @@ impl eframe::App for SysJaviApp {
             });
 
         // --- 3. COLUMNA IZQUIERDA (5 TARJETAS SELECCIONABLES) ---
+        // Ancho adaptable: ~36% de la ventana, entre 270 y 405 px
+        let side_w = (ctx.screen_rect().width() * 0.36).clamp(270.0, 405.0);
         egui::SidePanel::left("left_cards")
-            .exact_width(405.0)
+            .exact_width(side_w)
             .resizable(false)
             .frame(
                 egui::Frame::none()
@@ -1688,10 +1715,17 @@ impl eframe::App for SysJaviApp {
                         p.rect_stroke(rect, Rounding::same(2.0), Stroke::new(1.0_f32, t.border_dim));
                     }
 
+                    // En tarjetas estrechas la miniatura se reduce y se oculta la descripción
+                    let compact = rect.width() < 330.0;
+                    let (thumb_pad, thumb_size) = if compact {
+                        (10.0, Vec2::new(56.0, 42.0))
+                    } else {
+                        (14.0, Vec2::new(78.0, 58.0))
+                    };
                     // Miniatura gráfica a la izquierda
                     let thumb_rect = Rect::from_min_size(
-                        Pos2::new(rect.left() + 14.0, rect.top() + 14.0),
-                        Vec2::new(78.0, 58.0),
+                        Pos2::new(rect.left() + thumb_pad, rect.top() + thumb_pad),
+                        thumb_size,
                     );
                     self.draw_mini_chart(p, thumb_rect, sec);
 
@@ -1737,16 +1771,18 @@ impl eframe::App for SysJaviApp {
                         Pos2::new(text_x, rect.top() + 42.0),
                         Align2::LEFT_CENTER,
                         sec.title(),
-                        FontId::proportional(15.5),
+                        FontId::proportional(if compact { 13.5 } else { 15.5 }),
                         title_col,
                     );
-                    p.text(
-                        Pos2::new(text_x, rect.top() + 64.0),
-                        Align2::LEFT_CENTER,
-                        sec.short_desc(),
-                        FontId::proportional(11.5),
-                        sub_col,
-                    );
+                    if !compact {
+                        p.text(
+                            Pos2::new(text_x, rect.top() + 64.0),
+                            Align2::LEFT_CENTER,
+                            sec.short_desc(),
+                            FontId::proportional(11.5),
+                            sub_col,
+                        );
+                    }
 
                     ui.add_space(10.0);
                 }
