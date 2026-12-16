@@ -1553,7 +1553,7 @@ impl eframe::App for SysJaviApp {
                     ui.painter().circle_filled(dot_rect.center(), 4.5, t.accent_deep);
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("SYSJAVI")
+                        egui::RichText::new("sysJavi")
                             .font(FontId::proportional(18.0))
                             .strong()
                             .color(t.top_bar_text),
